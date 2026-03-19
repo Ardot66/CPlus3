@@ -1,0 +1,34 @@
+{
+  "provides" : "tree_sitter_c",
+
+  // Disable these if you don't want to link statically
+  "c-sources" : ["src/parser.c"],
+  "c-include-dirs" : ["src"],
+  "cflags" : "-O2",
+
+  "targets" : {
+    "windows-x64" : { },
+    "linux-x64" : { "cflags": "-fPIC" },
+    "linux-x86" : { "cflags": "-fPIC" },
+    "macos-x64" : { "cflags": "-fPIC" },
+    "macos-aarch64" : { "cflags": "-fPIC" },
+    "linux-aarch64" : {
+    },
+    "linux-riscv32" : {
+    },
+    "linux-riscv64" : {
+    },
+    "linux-x86" : {
+    },
+    "linux-x64" : {
+    },
+    "macos-aarch64" : {
+    },
+    "macos-x64" : {
+    },
+    "netbsd-x64" : {
+    },
+    "openbsd-x64" : {
+    },
+  }
+}

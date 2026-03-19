@@ -6,15 +6,11 @@
   // Directories where C3 library files may be found.
   "dependency-search-paths": [ "lib" ],
   // Libraries to use for all targets.
-  "dependencies": [ ],
+  "dependencies": ["tree_sitter", "tree_sitter_c"],
   // Authors, optionally with email.
   "authors": [ "John Doe <john.doe@example.com>" ],
   // Version using semantic versioning.
   "version": "0.1.0",
-  // Sources compiled for all targets.
-  "sources": [ "src/**" ],
-  // Test sources compiled for all targets.
-  "test-sources": [ "test/**" ],
   // C sources if the project also compiles C sources
   // relative to the project file.
   // "c-sources": [ "csource/**" ],
@@ -32,8 +28,26 @@
     "FirstProject": {
       // Executable or library.
       "type": "executable",
+      "linked-libraries": ["glfw"],
+      // Sources compiled for all targets.
+      "sources": [ "src/**" ],
+      // Test sources compiled for all targets.
+      "test-sources": [ "test/**" ],
+
       // Additional libraries, sources
       // and overrides of global settings here.
+    },
+    "GLFWParser": {
+      "type": "executable",
+      // Sources compiled for all targets.
+      "sources": [ "src/**" ],
+      // Test sources compiled for all targets.
+      "test-sources": [ "test/**" ],
+			// "sources": ["scripts/glfw_parser/*"],
+    },
+    "update-grammar": {
+      "type": "prepare",
+      "exec": [ "$PWD/update_tree_sitter_c.sh" ]
     },
   },
   // Global settings.
