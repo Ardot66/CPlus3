@@ -1,284 +1,134 @@
 module firstproject;
-import std::io;
+import std::io, std::io::path;
 import std::collections::list;
 import std::collections::set;
+import std::core::mem::allocator;
+import std::core::dstring;
 import ts;
 import tree_sitter_c;
 import libc;
+import arg_list;
 
-enum Tag
-{
-	COMMENT,
-	MULTILINE_COMMENT,
-	WHITESPACE,
-
-	DEFINE,
-	INCLUDE,
-
-	PREPROCESSOR,
-	TEXT
-}
-
-enum ParserState
-{
-	BLOCK,
-	COMMENT,
-	MULTILINE_COMMENT,
-	WHITESPACE,
-	PREPROCESSOR,
-	TEXT
-}
-
-struct Block
-{
-	Tag tag;
-	char[] contents;
-}
-
-alias ListBlock = List{Block};
-alias ListChar = List{char};
-// alias MapStringString = HashMap{String, String};
 alias HashSetString = HashSet{String};
 
-struct FileBlocks
+struct Symbols 
 {
-	ListBlock blocks;
-	DynamicArenaAllocator block_allocator;
+	TSSymbol declaration;
+	TSSymbol type_definition;
+	TSSymbol expression_statement;
+	TSSymbol primitive_type;
+	TSSymbol function_declarator;
+	TSSymbol struct_specifier;
+	TSSymbol enum_specifier;
+	TSSymbol union_specifier;
+	TSSymbol field_declaration_list;
+	TSSymbol field_declaration;
+	TSSymbol parenthesized_declarator;
+	TSSymbol pointer_declarator;
+	TSSymbol array_declarator;
+	TSSymbol parameter_declaration;
+	TSSymbol type_identifier;
+	TSSymbol field_identifier;
+	TSSymbol identifier;
+	TSSymbol parameter_list;
+	TSSymbol sized_type_specifier;
+	TSSymbol comment;
+	TSSymbol preproc_def;
+	TSSymbol preproc_call;
+	TSSymbol preproc_function_def;
 }
 
-fn bool is_newline(char c) @inline
-{
-	return c == '\n';
+fn TSSymbol get_symbol(TSLanguage *lang, ZString name) {
+	TSSymbol symbol = ts::language_symbol_for_name(lang, name, (uint)name.len(), true);
+	if((uint)symbol == 0) {
+		unreachable("Symbol '%s' does not exist", name);
+	}
+	return symbol;
 }
 
-fn bool is_whitespace(char c) @inline 
+macro Symbols populate_symbols(TSLanguage *lang)
 {
-	return c == ' ' || is_newline(c);
+	Symbols symbols;
+	TSSymbol symbol;
+	$foreach $ref : Symbols.membersof:
+		symbols.$eval($ref.nameof) = get_symbol(lang, $ref.nameof); 
+	$endforeach
+	return symbols;
 }
 
-fn void FileBlocks.add_block(&self, Tag tag, ListChar *contents)
+struct Fields
 {
-	self.blocks.push({
-		tag,
-		contents.to_array(&self.block_allocator)
-	});
-
-	contents.clear();
+	TSFieldId type;
+	TSFieldId body;
+	TSFieldId name;
+	TSFieldId declarator;
+	TSFieldId parameters;
 }
 
-fn void FileBlocks.free(&self)
-{
-	self.blocks.free();
-	self.block_allocator.free();
+fn TSFieldId get_field(TSLanguage *lang, ZString name) {
+	TSFieldId id = ts::language_field_id_for_name(lang, name, (uint)name.len());
+	if((uint)id == 0) {
+		unreachable("Field '%s' does not exist", name);
+	}
+	return id;
 }
 
-fn bool ListChar.begins_with(&self, String string)
+macro Fields populate_fields(TSLanguage *lang)
 {
-	if(string.len > self.size) {
-		return false;
+	Fields fields;
+	TSFieldId field;
+	$foreach $ref : Fields.membersof:
+		fields.$eval($ref.nameof) = get_field(lang, $ref.nameof); 
+	$endforeach
+	return fields;
+}
+
+struct ParseData 
+{
+	TSLanguage *lang;
+	Symbols symbols;
+	Fields fields;
+	File output;
+	String input;
+}
+
+fn String TSNode.text(self, String file){
+	return file[ts::node_start_byte(self)..ts::node_end_byte(self) - 1];
+}
+
+fn TSQuery *create_query(TSLanguage *p_lang, String p_query_string) {
+	uint error_offset;
+	TSQueryError error;
+	TSQuery *query = ts::query_new(p_lang, p_query_string.ptr, p_query_string.len, &error_offset, &error);
+	if(query == null) {
+		io::printfn("Error: %s at '%s'", error.nameof, p_query_string[error_offset..]);
+		unreachable("Failed to generate query");
 	}
 
-	for(isz i = 0; i < string.len; i++) {
-		if(self.[i] != string[i]) {
-			return false;
-		}
-	}
-
-	return true;
+	return query;
 }
 
-fn bool ListChar.ends_with(&self, String string)
-{
-	if(string.len > self.size) {
-		return false;
-	}
-
-	for(isz i = self.size - string.len, isz j = 0; i < self.size; i++, j++) {
-		if(self.[i] != string[j]) {
-			return false;
-		}
-	}
-
-	return true;
-}
-
-fn void FileBlocks.init(&self, Allocator p_alloc)
-{
-	self.block_allocator.init(p_alloc, 1024);
-	self.blocks.init(p_alloc);
-}
-
-fn void FileBlocks.clear(&self)
-{
-	self.block_allocator.reset();
-	self.blocks.clear();
-}
-
-fn void? FileBlocks.parse_blocks(&self, String p_filename)
-{
-	File file = file::open(p_filename, "rb")!;
-	defer (void)file.close();
-
-	ListChar block_buf;
-	block_buf.init(mem);
-	defer block_buf.free();
-
-	ParserState state = BLOCK;
-	char prev = ' ';
-	while (true) {
-		char? next_opt = file.read_byte();
-		bool at_eof = false;
-		if(catch err = next_opt) {
-			if(err == io::EOF) {
-				at_eof = true;
-			} else {
-				return err~;
-			}
-		} 
-		char next = next_opt ?? '\n';
-
-		switch OUTER: (state) {
-			case BLOCK:
-				if(!at_eof && !is_whitespace(next)) {
-					block_buf.push(next);
-					continue;
-				} else {
-					switch {
-						case is_newline(prev) && block_buf.begins_with("//"):
-							state = COMMENT;
-							nextcase OUTER: COMMENT;
-						case block_buf.begins_with("#"):
-							state = PREPROCESSOR;
-							nextcase OUTER: PREPROCESSOR;
-						case block_buf.begins_with("/*"):
-							state = MULTILINE_COMMENT;
-							nextcase OUTER: MULTILINE_COMMENT;
-						case !at_eof:
-							if(block_buf.size > 0) {
-								self.add_block(Tag.TEXT, &block_buf);
-							}
-							state = WHITESPACE;
-							nextcase OUTER: WHITESPACE;
-						default:
-							break OUTER;
-					}
-				}
-			case COMMENT:
-				if(!is_newline(next) && !at_eof) {
-					block_buf.push(next);
-				} else {
-					state = BLOCK;
-					self.add_block(Tag.COMMENT, &block_buf);
-					nextcase BLOCK;
-				}
-			case PREPROCESSOR:
-				if((!is_newline(next) || prev == '\\') && !at_eof) {
-					block_buf.push(next);
-				} else {
-					state = BLOCK;
-					Tag tag;
-					switch {
-						case block_buf.begins_with("#define"): tag = DEFINE;
-						case block_buf.begins_with("#include"): tag = INCLUDE;
-						default: tag = PREPROCESSOR;
-					}
-					self.add_block(tag, &block_buf);
-					nextcase BLOCK;
-				}
-			case MULTILINE_COMMENT:
-				if(!block_buf.ends_with("*/") && !at_eof) {
-					block_buf.push(next);
-				} else {
-					state = BLOCK;
-					self.add_block(Tag.MULTILINE_COMMENT, &block_buf);
-					nextcase BLOCK;
-				}
-			case WHITESPACE:
-				if(!at_eof && is_whitespace(next)) {
-					block_buf.push(next);
-				} else {
-					state = BLOCK;
-					self.add_block(WHITESPACE, &block_buf);
-					nextcase BLOCK;
-				}
-			default: unreachable("Invalid parser state: %d", state);
-		}
-
-		prev = next;
-		if(at_eof) {
-			break;
-		}
-	}
-}
-
-fn void? FileBlocks.write_blocks(&self, String p_filename)
-{
-	File file = file::open(p_filename, "wb")!;
-	defer (void)file.close();
-
-	for(int x = 0; x < self.blocks.size; x++)
-	{
-		Block *block = &self.blocks[x];
-		switch (block.tag)
-		{
-			case COMMENT:
-			case MULTILINE_COMMENT:
-			case TEXT:
-			case WHITESPACE:
-			case DEFINE:
-			case PREPROCESSOR:
-				file.write(block.contents)!;
-			case INCLUDE: continue; // Includes are ignored for now.
-		}
-	}
-}
-
-// <*
-//  @require p_count <= self.size - p_index
-// *>
-// fn void List.remove_range(&self, usz p_index, usz p_count)
-// {
-// 	for(usz i = p_index + p_count; i < self.size; i++) {
-// 		self.entries[i - p_count] = self.entries[i];
-// 	}
-
-// 	self.size -= p_count;
-// }
-
-constdef SplitMode 
-{
-	BRACKETS_AS_WHITESPACE = 1 << 0,
-	COMMAS_AS_WHITESPACE = 2 << 0,
-}
-
-fn bool split(String p_string, usz *r_index, String *r_string, SplitMode mode = 0) {
+fn bool split(String p_string, char[] p_splitters, usz *r_index, String *r_string) {
 	bool started = false;
 	usz start_index;
-	usz brackets;
 	for(; *r_index < p_string.len; *r_index += 1) {
 		char cur = p_string[*r_index];
-		bool whitespace = is_whitespace(cur) || 
-				(mode & SplitMode.BRACKETS_AS_WHITESPACE) && (cur == '(' || cur == ')') ||
-				(mode & SplitMode.COMMAS_AS_WHITESPACE) && cur == ',';
-
-		if(brackets == 0 && started && whitespace) {
+		bool splitter = false;
+		for(usz i = 0; i < p_splitters.len; i++) {
+			splitter |= p_splitters[i] == cur;
+		}
+		
+		if(started && splitter) {
 			*r_string = p_string[start_index..*r_index - 1];
+			*r_index += 1;
 			return true;
-		} else if (!started && !whitespace) {
+		} else if (!started && !splitter) {
 			started = true;
 			start_index = *r_index;
 		}
-
-		if(!(mode & SplitMode.BRACKETS_AS_WHITESPACE)) {
-			if(cur == '(') {
-				brackets += 1;
-			} else if (cur == ')') {
-				brackets -= 1;
-			}
-		}
 	}
 
-	if(brackets == 0 && started && *r_index == p_string.len) {
+	if(started && *r_index == p_string.len) {
 		*r_string = p_string[start_index..p_string.len - 1];
 		return true;
 	}
@@ -286,131 +136,450 @@ fn bool split(String p_string, usz *r_index, String *r_string, SplitMode mode = 
 	return false;
 }
 
-fn bool get_arg(String[] p_args, usz p_require_args, usz *r_index, String... p_variants)
+fn void parse_indent(ParseData *p_data, uint indent)
 {
-	for(usz i = 0; i < p_args.len; i++) {
-		for(usz j = 0; j < p_variants.len; j++) {
-			if(p_args[i] == p_variants[j]) {
-				if(p_args.len - i - 1 < p_require_args) {
-					io::printfn("Warning: arg %s requires at least %d parameters", p_variants[j], p_require_args);
-					return false;
-				}
+	for(int i = 0; i < indent; i++) {
+		io::fprintf(&p_data.output, "    ")!!;
+	}
+}
 
-				*r_index = i;
-				return true;
-			}
+fn void parse_print(ParseData *p_data, String format, args...)
+{
+	io::fprintf(&p_data.output, format, ...args)!!;
+}
+
+faultdef NODE_NOT_FOUND;
+fn TSNode? TSNode.find_child_recursive(self, TSSymbol symbol)
+{
+	if(ts::node_symbol(self) == symbol) {
+		return self;
+	}
+
+	uint child_count = ts::node_named_child_count(self);
+	for(int i = 0; i < child_count; i++) {
+		if(try TSNode found = ts::node_named_child(self, i).find_child_recursive(symbol)) {
+			return found;
 		}
 	}
 
-	return false;
+	return NODE_NOT_FOUND~;	
+}
+
+TSNode last;
+fn void TSNode.parse(self, ParseData *p_data, uint indent)
+{
+	if(ts::node_is_null(self)) {
+		io::printfn("%s", last.text(p_data.input));
+		unreachable("Null node when parsing");
+	}
+
+	String body_name = "";
+	switch (ts::node_symbol(self)) {
+		case p_data.symbols.declaration:
+			TSNode type = ts::node_child_by_field_id(self, p_data.fields.type);
+			TSNode declarator = ts::node_child_by_field_id(self, p_data.fields.declarator);
+			if(try TSNode func_declarator = declarator.find_child_recursive(p_data.symbols.function_declarator)) {
+				parse_print(p_data, "extern fn ");
+			}
+			type.parse(p_data, indent);
+			parse_print(p_data, " ");
+			declarator.parse(p_data, indent);
+			parse_print(p_data, ";\n");
+		case p_data.symbols.function_declarator: @pool() {
+			String identifier = ts::node_child_by_field_id(self, p_data.fields.declarator).text(p_data.input);
+			parse_print(p_data, identifier.pascal_to_snake_copy(tmem));
+			ts::node_child_by_field_id(self, p_data.fields.parameters).parse(p_data, indent);
+			parse_print(p_data, " @cname(\"%s\")", identifier);
+		};
+		case p_data.symbols.type_definition:
+			TSNode type = ts::node_child_by_field_id(self, p_data.fields.type);
+			TSNode declarator = ts::node_child_by_field_id(self, p_data.fields.declarator);
+			if(ts::node_symbol(declarator) == p_data.symbols.function_declarator) {
+				parse_indent(p_data, indent);
+				parse_print(p_data, "alias ");
+				// This abomination travels down the tree, finding the parenthesized_declarator, 
+				// the pointer_declarator, and finally the underlying type_identifier.
+				last = self;
+				ts::node_child_by_field_id(ts::node_named_child(ts::node_child_by_field_id(declarator, p_data.fields.declarator), 0), p_data.fields.declarator).parse(p_data, indent);
+				parse_print(p_data, " = fn ");
+				type.parse(p_data, indent);
+				ts::node_child_by_field_id(declarator, p_data.fields.parameters).parse(p_data, indent);
+				parse_print(p_data, ";\n");
+			} else if (ts::node_symbol(type) == p_data.symbols.struct_specifier) {
+				if(!ts::node_is_null(ts::node_child_by_field_id(type, p_data.fields.body))) {
+					type.parse(p_data, indent);
+				} else {
+					parse_indent(p_data, indent);
+					parse_print(p_data, "alias ");
+					type.parse(p_data, indent);
+					parse_print(p_data, " = void;\n");
+				}
+			} else {
+				parse_indent(p_data, indent);
+				parse_print(p_data, "alias ");
+				type.parse(p_data, indent);
+				parse_print(p_data, " = ");
+				declarator.parse(p_data, indent);
+				parse_print(p_data, ";\n");
+			}
+		case p_data.symbols.enum_specifier:
+			body_name = "\nconstdef ";
+			nextcase p_data.symbols.struct_specifier;
+		case p_data.symbols.union_specifier:
+			body_name = "\nunion ";
+			nextcase p_data.symbols.struct_specifier;
+		case p_data.symbols.struct_specifier:
+			if(body_name == "") {
+				body_name = "\nstruct ";
+			}
+
+			parse_indent(p_data, indent);
+			parse_print(p_data, body_name);
+			TSNode name = ts::node_child_by_field_id(self, p_data.fields.name);
+			if(!ts::node_is_null(name)) {
+				name.parse(p_data, indent);
+			}
+			TSNode body = ts::node_child_by_field_id(self, p_data.fields.body);
+			if(!ts::node_is_null(body)) {
+				parse_indent(p_data, indent);
+				parse_print(p_data, "\n{\n");
+				body.parse(p_data, indent + 1);
+				parse_indent(p_data, indent);
+				parse_print(p_data, "}\n");
+			}
+		case p_data.symbols.field_declaration_list:
+			uint named_child_count = ts::node_named_child_count(self);
+			for(uint i = 0; i < named_child_count; i++) {
+				ts::node_named_child(self, i).parse(p_data, indent);
+			}
+		case p_data.symbols.field_declaration:
+			parse_indent(p_data, indent);
+			parse_print(p_data, "");
+			ts::node_child_by_field_id(self, p_data.fields.type).parse(p_data, indent);
+			parse_print(p_data, " ");
+			ts::node_child_by_field_id(self, p_data.fields.declarator).parse(p_data, indent);
+			parse_print(p_data, ";\n");
+		case p_data.symbols.parameter_list:
+			parse_print(p_data, "(");
+			uint named_child_count = ts::node_named_child_count(self);
+			for(uint i = 0; i < named_child_count; i++) {
+				TSNode child = ts::node_named_child(self, i);
+				if(child.text(p_data.input) == "void") {
+					continue;
+				}
+				child.parse(p_data, indent);
+				if(i + 1 < named_child_count) {
+					parse_print(p_data, ", ");
+				}
+			}
+			parse_print(p_data, ")");
+		case p_data.symbols.parameter_declaration:
+			ts::node_child_by_field_id(self, p_data.fields.type).parse(p_data, indent);
+			TSNode declarator = ts::node_child_by_field_id(self, p_data.fields.declarator);
+			if(!ts::node_is_null(declarator)) {
+				parse_print(p_data, " ");
+				declarator.parse(p_data, indent);
+			}
+		case p_data.symbols.pointer_declarator:
+		case p_data.symbols.array_declarator:
+			parse_print(p_data, "*");
+			ts::node_child_by_field_id(self, p_data.fields.declarator).parse(p_data, indent);
+		case p_data.symbols.sized_type_specifier:
+			// TODO: Clean up this mess and set up fixes for other int types.
+
+			String size_specifier = ts::node_child(self, 0).text(p_data.input);
+			// Would get by field ID, but it seems that the type isn't always named for some reason.
+			TSNode type = ts::node_child(self, 1);
+			if(!ts::node_is_null(type)) {
+				String text = type.text(p_data.input);
+				if(text != "char") {
+					if(size_specifier == "unsigned") {
+						parse_print(p_data, "u");
+					}
+				}
+
+				if(ts::node_is_named(type)) {
+					type.parse(p_data, indent);
+				} else {
+					parse_print(p_data, text);
+				}
+			}
+		case p_data.symbols.primitive_type:
+			String text = self.text(p_data.input);
+			switch (text) {
+				case "int8_t": text = "ichar";
+				case "int16_t": text = "short";
+				case "int32_t": text = "int";
+				case "int64_t": text = "long";
+				case "uint8_t": text = "char";
+				case "uint16_t": text = "ushort";
+				case "uint32_t": text = "uint";
+				case "uint64_t": text = "ulong";
+				case "intptr_t": text = "iptr";
+				case "uintptr_t": text = "uptr";
+				case "ssize_t": text = "isz";
+				case "size_t": text = "usz";
+			}
+			parse_print(p_data, text);
+		case p_data.symbols.type_identifier: @pool() {
+			parse_print(p_data, self.text(p_data.input).snake_to_pascal_copy(tmem));
+		};
+		case p_data.symbols.identifier:
+		case p_data.symbols.field_identifier:
+			parse_print(p_data, self.text(p_data.input));
+		case p_data.symbols.preproc_def:
+		case p_data.symbols.expression_statement:
+		case p_data.symbols.preproc_call:
+		case p_data.symbols.preproc_function_def:
+		case p_data.symbols.comment:
+			break;
+		default:
+			io::printfn("Unexpected symbol '%s' in '%s'", ts::language_symbol_name(p_data.lang, ts::node_symbol(self)), self.text(p_data.input));
+	}
+}
+
+fn void? translate_file(String file_name, String module_name, HashSetString *exclude_defs) {
+	io::printfn("Translating %s as module %s", file_name, module_name);
+
+	Path? temp_dir;
+	// @pool() {
+	// 	temp_dir = path::temp_directory(tmem).append(mem, "/c_to_c3");
+	// 	if(catch err = temp_dir) {
+	// 		unreachable("Failed to find temporary directory with error %s", err.nameof);
+	// 	}
+	// };
+	
+	temp_dir = path::new(mem, "temp");
+
+	// if(catch err = path::mkdir(temp_dir)) {
+	// 	unreachable("Failed to create temporary directory with error %s", err.nameof);
+	// }
+	// defer (void)path::rmtree(temp_dir);
+
+	Path temp_stripped_path = temp_dir.append(mem, "stripped.h")!!;
+	defer temp_stripped_path.free();
+
+	const String TEMP_FILE_START_COMMENT = "/* TEMPORARY FILE START COURTESY OF ARDOT66 */\n";
+
+	do {
+		File input = file::open(file_name, "rb")!!;
+		defer (void)input.close();
+		File output = file::open(temp_stripped_path.str_view(), "wb")!!;
+		defer (void)output.close();
+
+		output.write(TEMP_FILE_START_COMMENT)!!;
+
+		char prev;
+		bool in_preprocessor = false;
+		while (true) {
+			char? next_opt = input.read_byte();
+			bool at_eof = false;
+			if(catch err = next_opt) {
+				if(err == io::EOF) {
+					at_eof = true;
+				} else {
+					return err~;
+				}
+			}
+			char next = next_opt ?? ' ';
+
+			if(next == '#') {
+				const String INCLUDE = "include";
+				char[INCLUDE.len] buf;
+				input.read(&buf)!!;
+				if(&buf != INCLUDE) {
+					output.write_byte('#')!!;
+					output.write(&buf)!!;
+				} else {
+					while((input.read_byte() ?? '\n') != '\n');
+					output.write_byte('\n')!!;
+				}
+				continue;
+			}
+
+			output.write_byte(next)!!;
+			prev = next;
+
+			if(at_eof) {
+				break;
+			}
+		}
+	};
+
+	Path temp_done_path = temp_dir.append(mem, "done.h")!!;
+	defer temp_done_path.free();
+
+	@pool() {
+		libc::system(string::tformat_zstr("gcc -E -P -C -dD -undef %s -o %s", temp_stripped_path, temp_done_path));
+	};
+
+	ParseData data;
+
+	// Create a parser.
+	TSParser *parser = ts::parser_new();
+	defer ts::parser_delete(parser);
+	data.lang = tree_sitter_c::language();
+	ts::parser_set_language(parser, data.lang);
+
+	data.symbols = populate_symbols(data.lang);
+	data.fields = populate_fields(data.lang);
+
+	String file_whole = (String)file::load(mem, temp_done_path.str_view())!!;
+	defer free(file_whole);
+	data.input = file_whole[file_whole.index_of(TEMP_FILE_START_COMMENT)!! + TEMP_FILE_START_COMMENT.len..];
+
+	String output_file_name = string::format(mem, "%s.c3", file_name[..^3]);
+	data.output = file::open(output_file_name, "wb")!!;
+	free(output_file_name);
+	defer (void)data.output.close();
+
+	TSTree *tree = ts::parser_parse_string(
+		parser,
+		null,
+		data.input.ptr,
+		data.input.len
+	);
+	defer ts::tree_delete(tree);
+	TSNode root_node = ts::tree_root_node(tree);
+
+	io::fprintf(&data.output, "module %s;\n\n", module_name)!!;
+
+	TSQueryCursor *cursor = ts::query_cursor_new();
+	defer ts::query_cursor_delete(cursor);
+
+	do {
+		TSQuery *query = create_query(data.lang,
+				"(preproc_def"
+				"  name: (identifier) @identifier"
+				"  value: (preproc_arg) @arg) @def"
+		);
+		defer ts::query_delete(query);
+
+		ts::query_cursor_exec(cursor, query, root_node);
+
+		data.output.write("constdef Def\n{\n")!!;
+
+		HashSetString defined;
+		defined.init(mem);
+		defer defined.free();
+
+		TSQueryMatch match;
+		while(ts::query_cursor_next_match(cursor, &match)) {
+			TSNode definition = match.captures[0].node;
+			// TSNode comment = ts::node_prev_sibling(definition);
+			// if(!ts::node_is_null(comment)) {
+
+			// }
+
+			TSNode identifier = match.captures[1].node;
+			TSNode value = match.captures[2].node;
+
+			String identifier_text = identifier.text(data.input);
+			if(exclude_defs.contains(identifier_text)) {
+				continue;
+			}
+
+			String value_text = value.text(data.input);
+			if(value_text.starts_with("#")) {
+				continue;
+			}
+
+			bool initialized = false;
+			DString dynamic_identifier;
+			defer dynamic_identifier.free();
+			usz added = 0;
+			for(usz i, String val; split(value_text, "()|& ", &i, &val);) {
+				if(!defined.contains(val)) {
+					continue;
+				}
+
+				if(!initialized) {
+					dynamic_identifier = dstring::new(mem, value_text);
+					initialized = true;
+				}
+
+				usz index = val.ptr - value_text.ptr;
+				dynamic_identifier.insert_chars_at(index + added, "Def.");
+				added += 4;
+			}
+
+			if(initialized) {
+				value_text = dynamic_identifier.str_view();
+			}
+
+			io::fprintf(&data.output, "	%s = %s,\n", identifier_text, value_text)!!;
+			defined.add(identifier_text);
+		}
+		data.output.write("}\n\n")!!;
+	};
+
+	uint count = ts::node_named_child_count(root_node);
+	for(uint i = 0; i < count; i++) {
+		TSNode child = ts::node_named_child(root_node, i);
+		child.parse(&data, 0);
+		// ZString string = ts::node_string(child);
+		// io::fprintn(&data.output, child.text(data.input))!!;
+		// io::fprintn(&data.output, string)!!;
+		// free(string);
+	}
 }
 
 fn int main(String[] p_args)
 {
+	ArgList arg_list = arg_list::init(mem, p_args);
+	defer arg_list.free();
+
+	usz exclude_def_opt = arg_list.register_option(
+		{"-ed", "--exclude-def"},
+		1, 1,
+		"", "",
+	);
+
+	usz module_opt = arg_list.register_option(
+		{"-m", "--module"},
+		1, 1,
+		"", "",
+	);
+
 	HashSetString exclude_defs;
 	exclude_defs.init(mem);
 	defer exclude_defs.free();
 
-	usz arg;
-	switch {
-		case get_arg(p_args, 1, &arg, "-ed", "--exclude-def"):
-			String exclude_list = p_args[arg + 1];
-			for(usz i = 0, String exclude; split(exclude_list, &i, &exclude, SplitMode.COMMAS_AS_WHITESPACE);) {
-				exclude_defs.add(exclude);
-			}
-	}
-
-	FileBlocks blocks;
-	blocks.init(mem);
-	defer blocks.free();
-
-	blocks.parse_blocks("/usr/include/GLFW/glfw3.h")!!;
-	blocks.write_blocks("temp.h")!!;
-	blocks.clear();
-
-	libc::system("gcc -E -P -C -dD -undef temp.h -o test.h");
-
-	blocks.parse_blocks("test.h")!!;
-
-	usz ignore_blocks = 0;
-	for(usz x = 0;; x++) {
-		Block *block = &blocks.blocks[x];
-		if((block.tag != DEFINE && block.tag != WHITESPACE) || x >= blocks.blocks.size){
-			ignore_blocks = x + 20;
-			break;
+	arg_list.@get_option(exclude_def_opt; String[] args) {
+		String exclude_list = args[1];
+		for(usz i = 0, String exclude; split(exclude_list, " ,", &i, &exclude);) {
+			exclude_defs.add(exclude);
 		}
-	}
-
-	File output = file::open("final.c3", "wb")!!;
-
-	do {
-		HashSetString defined;
-		defined.init(mem);
-		defer defined.free();
-		
-		output.write("constdef Def\n{\n")!!;
-		Block *prev_block = null;
-		for OUTER: (usz x = ignore_blocks; x < blocks.blocks.size; x++) {
-			Block *block = &blocks.blocks[x];
-			if(block.tag != DEFINE) {
-				continue;
-			}
-
-			const String PREFIX = "#define";
-			String name;
-			String value;
-			bool finished = false;
-
-			for INNER: (usz stage = 0, usz y = PREFIX.len, String val; split((String)block.contents, &y, &val); stage++) {
-				switch (stage) {
-					case 0:	
-						if(string::char_in_set('(', val)) {
-							continue OUTER;
-						} else {
-							name = val;
-						}
-					case 1:
-						value = (String)block.contents[((char *)val - (char *)block.contents)..block.contents.len - 1];
-						finished = true;
-						break INNER;
-				}
-			}
-
-			if(exclude_defs.contains(name)) {
-				continue;
-			}
-
-			usz added = 0;
-			DString final_value = dstring::new(mem, value);
-			defer final_value.free();
-			for INNER: (usz y = 0, String val; split(value, &y, &val, SplitMode.BRACKETS_AS_WHITESPACE); ) {
-				if(defined.contains(val)) {
-					usz index = (char *)val - (char *)value + added;
-					added += 4;
-					final_value.insert_chars_at(index, "Def.");
-				}
-			}
-
-			if(finished) {
-				defined.add(name);
-				io::fprintf(&output, "	%s = %s,\n", name, final_value)!!;
-			}
-
-			prev_block = block;
-		}
-		output.write("}\n\n")!!;
 	};
 
-	for (usz x = ignore_blocks; x < blocks.blocks.size; x++) {
-		Block *block = &blocks.blocks[x];
-		if(block.tag != TEXT) {
-			continue;
-		}
-		String contents = (String)block.contents;
+	String module_name = "";
+	arg_list.@get_option(module_opt; String[] args) {
+		module_name = args[1];
+	};
 
-		switch {
-			case contents == "typedef":
-			
+	arg_list.find_claims();
+
+	for(usz i = 1, String arg; arg_list.iterate_unclaimed(&i, &arg);){
+		if(!arg.ends_with(".h") && !arg.ends_with(".c")) {
+			io::printfn("Warning: cannot parse file '%s'; it must be a .c or .h file", arg);
+		}
+
+		String file_name = arg;
+		bool module_name_was_blank = false;
+		if(module_name == "") {
+			module_name_was_blank = true;
+			usz? path_end = file_name.rindex_of_char('/');
+			if(catch path_end) {
+				module_name = file_name[..^2];
+			} else {
+				module_name = file_name[path_end + 1..^2];
+			}
+		}
+
+		translate_file(file_name, module_name, &exclude_defs)!!;
+
+		if(module_name_was_blank) {
+			module_name = "";
 		}
 	}
 
