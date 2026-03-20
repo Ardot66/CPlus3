@@ -165,11 +165,15 @@ fn TSNode? TSNode.find_child_recursive(self, TSSymbol symbol)
 	return NODE_NOT_FOUND~;	
 }
 
-TSNode last;
+fn void parse_type(ParseData *p_data, TSNode p_type, String p_declaration, String p_identifier)
+{
+	p_type.parse(p_data, 0);
+	parse_print(p_data, "%s%s", p_declaration[..p_identifier.ptr - p_declaration.ptr - 1], p_declaration[p_identifier.len + p_identifier.ptr - p_declaration.ptr..]);
+}
+
 fn void TSNode.parse(self, ParseData *p_data, uint indent)
 {
 	if(ts::node_is_null(self)) {
-		io::printfn("%s", last.text(p_data.input));
 		unreachable("Null node when parsing");
 	}
 
@@ -199,7 +203,6 @@ fn void TSNode.parse(self, ParseData *p_data, uint indent)
 				parse_print(p_data, "alias ");
 				// This abomination travels down the tree, finding the parenthesized_declarator, 
 				// the pointer_declarator, and finally the underlying type_identifier.
-				last = self;
 				ts::node_child_by_field_id(ts::node_named_child(ts::node_child_by_field_id(declarator, p_data.fields.declarator), 0), p_data.fields.declarator).parse(p_data, indent);
 				parse_print(p_data, " = fn ");
 				type.parse(p_data, indent);
@@ -216,10 +219,11 @@ fn void TSNode.parse(self, ParseData *p_data, uint indent)
 				}
 			} else {
 				parse_indent(p_data, indent);
-				parse_print(p_data, "alias ");
-				type.parse(p_data, indent);
-				parse_print(p_data, " = ");
-				declarator.parse(p_data, indent);
+				String identifier = declarator.find_child_recursive(p_data.symbols.type_identifier).text(p_data.input)!!;
+				String pascal_identifier = identifier;
+				pascal_identifier.convert_snake_to_pascal();
+				parse_print(p_data, "alias %s = ", pascal_identifier);
+				parse_type(p_data, type, declarator.text(p_data.input), identifier);
 				parse_print(p_data, ";\n");
 			}
 		case p_data.symbols.enum_specifier:
@@ -233,19 +237,33 @@ fn void TSNode.parse(self, ParseData *p_data, uint indent)
 				body_name = "\nstruct ";
 			}
 
-			parse_indent(p_data, indent);
-			parse_print(p_data, body_name);
 			TSNode name = ts::node_child_by_field_id(self, p_data.fields.name);
-			if(!ts::node_is_null(name)) {
-				name.parse(p_data, indent);
-			}
 			TSNode body = ts::node_child_by_field_id(self, p_data.fields.body);
-			if(!ts::node_is_null(body)) {
+
+			TSNode parent = ts::node_parent(self);
+			TSSymbol parent_symbol = ts::node_symbol(parent);
+			if(parent_symbol == p_data.symbols.field_declaration || parent_symbol == p_data.symbols.type_definition || !ts::node_is_null(body)) {
+				if(!ts::node_is_null(body)) {
+					parse_indent(p_data, indent);
+					parse_print(p_data, body_name);
+				}
+
+				if(!ts::node_is_null(name)) {
+					name.parse(p_data, indent);
+				}
+
+				if(!ts::node_is_null(body)) {
+					parse_indent(p_data, indent);
+					parse_print(p_data, "\n{\n");
+					body.parse(p_data, indent + 1);
+					parse_indent(p_data, indent);
+					parse_print(p_data, "}\n");
+				}
+			} else {
 				parse_indent(p_data, indent);
-				parse_print(p_data, "\n{\n");
-				body.parse(p_data, indent + 1);
-				parse_indent(p_data, indent);
-				parse_print(p_data, "}\n");
+				parse_print(p_data, "alias ");
+				name.parse(p_data, indent);
+				parse_print(p_data, " = void;\n");
 			}
 		case p_data.symbols.field_declaration_list:
 			uint named_child_count = ts::node_named_child_count(self);
@@ -254,11 +272,10 @@ fn void TSNode.parse(self, ParseData *p_data, uint indent)
 			}
 		case p_data.symbols.field_declaration:
 			parse_indent(p_data, indent);
-			parse_print(p_data, "");
-			ts::node_child_by_field_id(self, p_data.fields.type).parse(p_data, indent);
-			parse_print(p_data, " ");
-			ts::node_child_by_field_id(self, p_data.fields.declarator).parse(p_data, indent);
-			parse_print(p_data, ";\n");
+			TSNode declarator = ts::node_child_by_field_id(self, p_data.fields.declarator);
+			String identifier = declarator.find_child_recursive(p_data.symbols.field_identifier).text(p_data.input)!!;
+			parse_type(p_data, ts::node_child_by_field_id(self, p_data.fields.type), declarator.text(p_data.input), identifier);
+			parse_print(p_data, " %s;\n", identifier);
 		case p_data.symbols.parameter_list:
 			parse_print(p_data, "(");
 			uint named_child_count = ts::node_named_child_count(self);
@@ -274,11 +291,16 @@ fn void TSNode.parse(self, ParseData *p_data, uint indent)
 			}
 			parse_print(p_data, ")");
 		case p_data.symbols.parameter_declaration:
-			ts::node_child_by_field_id(self, p_data.fields.type).parse(p_data, indent);
 			TSNode declarator = ts::node_child_by_field_id(self, p_data.fields.declarator);
+			String declarator_text, identifier_text;
 			if(!ts::node_is_null(declarator)) {
-				parse_print(p_data, " ");
-				declarator.parse(p_data, indent);
+				declarator_text = declarator.text(p_data.input);
+				identifier_text = declarator.find_child_recursive(p_data.symbols.identifier).text(p_data.input) ?? declarator_text;
+			}
+
+			parse_type(p_data, ts::node_child_by_field_id(self, p_data.fields.type), declarator_text, identifier_text);
+			if(!ts::node_is_null(declarator)) {
+				parse_print(p_data, " %s", identifier_text);
 			}
 		case p_data.symbols.pointer_declarator:
 		case p_data.symbols.array_declarator:
@@ -303,6 +325,10 @@ fn void TSNode.parse(self, ParseData *p_data, uint indent)
 				} else {
 					parse_print(p_data, text);
 				}
+			} else {
+				// In this case it's probably a 'unsigned' without a type qualifier, so uint is the
+				// best bet.
+				parse_print(p_data, "uint");
 			}
 		case p_data.symbols.primitive_type:
 			String text = self.text(p_data.input);
@@ -338,28 +364,29 @@ fn void TSNode.parse(self, ParseData *p_data, uint indent)
 	}
 }
 
-fn void? translate_file(String file_name, String module_name, HashSetString *exclude_defs) {
+fn void? translate_file(String file_name, String module_name, HashSetString *exclude_defs, bool dump_intermediary, bool dump_nodes) {
 	io::printfn("Translating %s as module %s", file_name, module_name);
 
 	Path? temp_dir;
-	// @pool() {
-	// 	temp_dir = path::temp_directory(tmem).append(mem, "/c_to_c3");
-	// 	if(catch err = temp_dir) {
-	// 		unreachable("Failed to find temporary directory with error %s", err.nameof);
-	// 	}
-	// };
+	@pool() {
+		temp_dir = path::temp_directory(tmem).append(mem, "/c_to_c3");
+		if(catch err = temp_dir) {
+			unreachable("Failed to find temporary directory with error %s", err.nameof);
+		}
+	};
 	
-	temp_dir = path::new(mem, "temp");
+	if(catch err = path::mkdir(temp_dir)) {
+		unreachable("Failed to create temporary directory with error %s", err.nameof);
+	}
+	defer (void)path::rmtree(temp_dir);
 
-	// if(catch err = path::mkdir(temp_dir)) {
-	// 	unreachable("Failed to create temporary directory with error %s", err.nameof);
-	// }
-	// defer (void)path::rmtree(temp_dir);
-
-	Path temp_stripped_path = temp_dir.append(mem, "stripped.h")!!;
+	Path temp_stripped_path = dump_intermediary ? path::new(mem, "intermediary1.h")!! : temp_dir.append(mem, "stripped.h")!!;
 	defer temp_stripped_path.free();
 
-	const String TEMP_FILE_START_COMMENT = "/* TEMPORARY FILE START COURTESY OF ARDOT66 */\n";
+	// Adding this random hash to guard comments to be absolutely certain they NEVER conflict.
+	const String GUARD_HASH = "ZmFzdGVybGFib3Jjb25zb25hbnR0cmFpbnB1dHRpbmc";
+	const String FILE_START_GUARD = "/* FILE START (" +++ GUARD_HASH +++ ") */\n";
+	const String INCLUDE_GUARD= "/* INCLUDE (" +++ GUARD_HASH +++ ") */\n";
 
 	do {
 		File input = file::open(file_name, "rb")!!;
@@ -367,9 +394,8 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 		File output = file::open(temp_stripped_path.str_view(), "wb")!!;
 		defer (void)output.close();
 
-		output.write(TEMP_FILE_START_COMMENT)!!;
+		output.write(FILE_START_GUARD)!!;
 
-		char prev;
 		bool in_preprocessor = false;
 		while (true) {
 			char? next_opt = input.read_byte();
@@ -383,22 +409,40 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 			}
 			char next = next_opt ?? ' ';
 
-			if(next == '#') {
+			if(in_preprocessor && next != ' ') {
+				in_preprocessor = false;
 				const String INCLUDE = "include";
 				char[INCLUDE.len] buf;
-				input.read(&buf)!!;
-				if(&buf != INCLUDE) {
-					output.write_byte('#')!!;
-					output.write(&buf)!!;
-				} else {
-					while((input.read_byte() ?? '\n') != '\n');
+				buf[0] = next;
+				input.read(buf[1..])!!;
+				bool is_include = &buf == INCLUDE;
+
+				if(is_include) {
+					// The idea here is that headers must be included for preprocessing to succeed,
+					// however we don't want all the other junk that comes with headers. To solve this
+					// these guards are added so that header content can be neatly trimmed out later.
+					output.write(INCLUDE_GUARD)!!;
+				}
+
+				output.write_byte('#')!!;
+				output.write(&buf)!!;
+
+				if(is_include) {
+					char read;
+					while((read = input.read_byte() ?? '\n') != '\n') {
+						output.write_byte(read)!!;
+					}
 					output.write_byte('\n')!!;
+					output.write(INCLUDE_GUARD)!!;
 				}
 				continue;
 			}
 
-			output.write_byte(next)!!;
-			prev = next;
+			if(next == '#') {
+				in_preprocessor = true;
+			} else {
+				output.write_byte(next)!!;
+			}
 
 			if(at_eof) {
 				break;
@@ -406,7 +450,7 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 		}
 	};
 
-	Path temp_done_path = temp_dir.append(mem, "done.h")!!;
+	Path temp_done_path = dump_intermediary ? path::new(mem, "intermediary2.h")!! : temp_dir.append(mem, "done.h")!!;
 	defer temp_done_path.free();
 
 	@pool() {
@@ -426,7 +470,58 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 
 	String file_whole = (String)file::load(mem, temp_done_path.str_view())!!;
 	defer free(file_whole);
-	data.input = file_whole[file_whole.index_of(TEMP_FILE_START_COMMENT)!! + TEMP_FILE_START_COMMENT.len..];
+	data.input = file_whole[file_whole.index_of(FILE_START_GUARD)!! + FILE_START_GUARD.len..];
+
+	{
+		bool in_include = false;
+		usz dest;
+		for(usz i; i < data.input.len; i++) {
+			String input = data.input[i..];
+			const String DEFINE = "#define";
+			if(input.starts_with(INCLUDE_GUARD)) {
+				i += INCLUDE_GUARD.len;
+				in_include = !in_include;
+			} else if(input.starts_with(DEFINE) && input[DEFINE.len] != '\n') {
+				// This is a temporary (and completely cursed) fix for what seems to be
+				// https://github.com/tree-sitter/tree-sitter-c/issues/212
+				// An extra newline has to be added after empty defines to avoid issues.
+				bool empty = true;
+				int stage;
+				usz end;
+				for(usz j = i + DEFINE.len; j < data.input.len; j++) {
+					char next = data.input[j];
+					if(stage == 0 && next != ' ') {
+						stage += 1;
+						continue;
+					} else if(stage == 1 && next == ' ') {
+						stage += 1;
+						end = j;
+					} else if(stage != 2){
+						continue;
+					}
+
+					if(next == '\n') {
+						break;
+					} else if(next != ' ') {
+						empty = false;
+					}
+				}
+				if(empty) {
+					data.input[end] = '\n';
+				}
+			}
+
+			if(in_include) {
+				continue;
+			}
+
+			data.input[dest] = data.input[i];
+			dest += 1;
+		}
+		data.input = data.input[..dest - 1];
+	}
+
+	file::save("test.h", data.input)!!;
 
 	String output_file_name = string::format(mem, "%s.c3", file_name[..^3]);
 	data.output = file::open(output_file_name, "wb")!!;
@@ -466,6 +561,7 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 		TSQueryMatch match;
 		while(ts::query_cursor_next_match(cursor, &match)) {
 			TSNode definition = match.captures[0].node;
+
 			// TSNode comment = ts::node_prev_sibling(definition);
 			// if(!ts::node_is_null(comment)) {
 
@@ -473,6 +569,12 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 
 			TSNode identifier = match.captures[1].node;
 			TSNode value = match.captures[2].node;
+
+			// String definition_text = definition.text(data.input);
+			// // A bug in the c tree-sitter can cause extra stuff to get grabbed
+			// if(try usz index = definition_text.index_of_char('\n', 0) && definition_text[index] != '\\') {
+			// 	continue;
+			// }
 
 			String identifier_text = identifier.text(data.input);
 			if(exclude_defs.contains(identifier_text)) {
@@ -508,6 +610,13 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 			}
 
 			io::fprintf(&data.output, "	%s = %s,\n", identifier_text, value_text)!!;
+
+			if(dump_nodes) {
+				ZString string = ts::node_string(definition);
+				io::fprintn(&data.output, string)!!;
+				free(string);
+			}
+
 			defined.add(identifier_text);
 		}
 		data.output.write("}\n\n")!!;
@@ -517,10 +626,11 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 	for(uint i = 0; i < count; i++) {
 		TSNode child = ts::node_named_child(root_node, i);
 		child.parse(&data, 0);
-		// ZString string = ts::node_string(child);
-		// io::fprintn(&data.output, child.text(data.input))!!;
-		// io::fprintn(&data.output, string)!!;
-		// free(string);
+		if(dump_nodes) {
+			ZString string = ts::node_string(child);
+			io::fprintn(&data.output, string)!!;
+			free(string);
+		}
 	}
 }
 
@@ -541,6 +651,18 @@ fn int main(String[] p_args)
 		"", "",
 	);
 
+	usz dump_intermediary_opt = arg_list.register_option(
+		{"-di", "--dump-intermediary"},
+		0, 0,
+		"", "",
+	);
+
+	usz dump_nodes_opt = arg_list.register_option(
+		{"-dn", "--dump-nodes"},
+		0, 0,
+		"", "",
+	);
+
 	HashSetString exclude_defs;
 	exclude_defs.init(mem);
 	defer exclude_defs.free();
@@ -557,6 +679,16 @@ fn int main(String[] p_args)
 		module_name = args[1];
 	};
 
+	bool dump_intermediary = false;
+	arg_list.@get_option(dump_intermediary_opt; String[] args) {
+		dump_intermediary = true;
+	};
+
+	bool dump_nodes = false;
+	arg_list.@get_option(dump_nodes_opt; String[] args) {
+		dump_nodes = true;
+	};
+
 	arg_list.find_claims();
 
 	for(usz i = 1, String arg; arg_list.iterate_unclaimed(&i, &arg);){
@@ -570,13 +702,13 @@ fn int main(String[] p_args)
 			module_name_was_blank = true;
 			usz? path_end = file_name.rindex_of_char('/');
 			if(catch path_end) {
-				module_name = file_name[..^2];
+				module_name = file_name[..^3];
 			} else {
-				module_name = file_name[path_end + 1..^2];
+				module_name = file_name[path_end + 1..^3];
 			}
 		}
 
-		translate_file(file_name, module_name, &exclude_defs)!!;
+		translate_file(file_name, module_name, &exclude_defs, dump_intermediary, dump_nodes)!!;
 
 		if(module_name_was_blank) {
 			module_name = "";
