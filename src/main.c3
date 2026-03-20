@@ -479,7 +479,10 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 	defer temp_done_path.free();
 
 	@pool() {
-		libc::system(string::tformat_zstr("gcc -E -P -C -dD -undef %s %s -o %s", gcc_args, temp_stripped_path, temp_done_path));
+		CInt result = libc::system(string::tformat_zstr("gcc -E -P -C -dD -undef %s %s -o %s", gcc_args, temp_stripped_path, temp_done_path));
+		if(result) {
+			io::printfn("Internal gcc instance exited with code %d, cancelling translation of '%s'", result, file_name);
+		}
 	};
 
 	ParseData data;
