@@ -208,22 +208,20 @@ fn void TSNode.parse(self, ParseData *p_data, uint indent)
 				type.parse(p_data, indent);
 				ts::node_child_by_field_id(declarator, p_data.fields.parameters).parse(p_data, indent);
 				parse_print(p_data, ";\n");
-			} else if (ts::node_symbol(type) == p_data.symbols.struct_specifier) {
-				if(!ts::node_is_null(ts::node_child_by_field_id(type, p_data.fields.body))) {
-					type.parse(p_data, indent);
-				} else {
-					parse_indent(p_data, indent);
-					parse_print(p_data, "alias ");
-					type.parse(p_data, indent);
-					parse_print(p_data, " = void;\n");
-				}
+			} else if (ts::node_symbol(type) == p_data.symbols.struct_specifier && !ts::node_is_null(ts::node_child_by_field_id(type, p_data.fields.body))) {
+				type.parse(p_data, indent);
 			} else {
 				parse_indent(p_data, indent);
 				String identifier = declarator.find_child_recursive(p_data.symbols.type_identifier).text(p_data.input)!!;
 				String pascal_identifier = identifier;
 				pascal_identifier.convert_snake_to_pascal();
 				parse_print(p_data, "alias %s = ", pascal_identifier);
-				parse_type(p_data, type, declarator.text(p_data.input), identifier);
+				if(ts::node_symbol(type) == p_data.symbols.struct_specifier && (type.find_child_recursive(p_data.symbols.type_identifier).text(p_data.input) ?? "") == identifier) {
+					// This handles this edge case: typedef struct x x;
+					parse_print(p_data, "void");
+				} else {
+					parse_type(p_data, type, declarator.text(p_data.input), identifier);
+				}
 				parse_print(p_data, ";\n");
 			}
 		case p_data.symbols.enum_specifier:
@@ -569,12 +567,6 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 
 			TSNode identifier = match.captures[1].node;
 			TSNode value = match.captures[2].node;
-
-			// String definition_text = definition.text(data.input);
-			// // A bug in the c tree-sitter can cause extra stuff to get grabbed
-			// if(try usz index = definition_text.index_of_char('\n', 0) && definition_text[index] != '\\') {
-			// 	continue;
-			// }
 
 			String identifier_text = identifier.text(data.input);
 			if(exclude_defs.contains(identifier_text)) {
