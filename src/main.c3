@@ -148,6 +148,22 @@ fn void parse_print(ParseData *p_data, String format, args...)
 	io::fprintf(&p_data.output, format, ...args)!!;
 }
 
+fn void TSNode.parse_comment(self, ParseData *p_data, uint indent)
+{
+	String comment = self.text(p_data.input);
+	TSNode next_sibling = ts::node_next_named_sibling(self);
+	if(!ts::node_is_null(next_sibling) && ts::node_symbol(next_sibling) != p_data.symbols.comment && comment.starts_with("/*")) {
+		comment[0] = '<';
+		comment[^1] = '>';
+	}
+
+	parse_print(p_data, "\n");
+	for(usz i, String line; split(comment, "\n", &i, &line);) {
+		parse_indent(p_data, indent);
+		parse_print(p_data, "%s\n", line);
+	}
+}
+
 faultdef NODE_NOT_FOUND;
 fn TSNode? TSNode.find_child_recursive(self, TSSymbol symbol)
 {
@@ -351,11 +367,17 @@ fn void TSNode.parse(self, ParseData *p_data, uint indent)
 		case p_data.symbols.identifier:
 		case p_data.symbols.field_identifier:
 			parse_print(p_data, self.text(p_data.input));
+		case p_data.symbols.comment:
+			TSNode next_sibling = ts::node_next_named_sibling(self);
+			if(!ts::node_is_null(next_sibling) && ts::node_symbol(next_sibling) == p_data.symbols.preproc_def) {
+				break;
+			}
+
+			self.parse_comment(p_data, indent);
 		case p_data.symbols.preproc_def:
 		case p_data.symbols.expression_statement:
 		case p_data.symbols.preproc_call:
 		case p_data.symbols.preproc_function_def:
-		case p_data.symbols.comment:
 			break;
 		default:
 			io::printfn("Unexpected symbol '%s' in '%s'", ts::language_symbol_name(p_data.lang, ts::node_symbol(self)), self.text(p_data.input));
@@ -387,8 +409,13 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 	const String INCLUDE_GUARD= "/* INCLUDE (" +++ GUARD_HASH +++ ") */\n";
 
 	do {
-		File input = file::open(file_name, "rb")!!;
+		File? input = file::open(file_name, "rb");
 		defer (void)input.close();
+		if(catch err = input) {
+			io::printfn("ERROR: Could not open input file '%s' (%s)", file_name, err.nameof);
+			return;
+		}
+
 		File output = file::open(temp_stripped_path.str_view(), "wb")!!;
 		defer (void)output.close();
 
@@ -482,7 +509,7 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 			} else if(input.starts_with(DEFINE) && input[DEFINE.len] != '\n') {
 				// This is a temporary (and completely cursed) fix for what seems to be
 				// https://github.com/tree-sitter/tree-sitter-c/issues/212
-				// An extra newline has to be added after empty defines to avoid issues.
+				// An extra newline has to be added after empty defines to avoid the issue.
 				bool empty = true;
 				int stage;
 				usz end;
@@ -558,10 +585,10 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 		while(ts::query_cursor_next_match(cursor, &match)) {
 			TSNode definition = match.captures[0].node;
 
-			// TSNode comment = ts::node_prev_sibling(definition);
-			// if(!ts::node_is_null(comment)) {
-
-			// }
+			TSNode comment = ts::node_prev_sibling(definition);
+			if(!ts::node_is_null(comment) && ts::node_symbol(comment) == data.symbols.comment) {
+				comment.parse_comment(&data, 1);
+			}
 
 			TSNode identifier = match.captures[1].node;
 			TSNode value = match.captures[2].node;
