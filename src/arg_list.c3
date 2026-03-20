@@ -15,8 +15,6 @@ struct Option
 	String[] aliases;
 	isz min_claims;
 	isz max_claims;
-	String brief;
-	String description;
 }
 alias ListOption = List{Option};
 
@@ -48,14 +46,12 @@ fn void ArgList.free(&self)
 	self.options.free();
 }
 
-fn usz ArgList.register_option(&self, String[] aliases, isz min_claims, isz max_claims, String brief, String description)
+fn usz ArgList.register_option(&self, String[] aliases, isz min_claims, isz max_claims)
 {
 	Option option = {
 		.aliases = aliases,
 		.min_claims = min_claims,
 		.max_claims = max_claims,
-		.brief = brief,
-		.description = description,
 	};
 
 	for(usz i = 0; i < self.args.len; i++) {

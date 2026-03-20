@@ -384,7 +384,7 @@ fn void TSNode.parse(self, ParseData *p_data, uint indent)
 	}
 }
 
-fn void? translate_file(String file_name, String module_name, HashSetString *exclude_defs, bool dump_intermediary, bool dump_nodes) {
+fn void? translate_file(String file_name, String module_name, HashSetString *exclude_defs, String gcc_args, bool dump_intermediary, bool dump_nodes) {
 	io::printfn("Translating %s as module %s", file_name, module_name);
 
 	Path? temp_dir;
@@ -479,7 +479,7 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 	defer temp_done_path.free();
 
 	@pool() {
-		libc::system(string::tformat_zstr("gcc -E -P -C -dD -undef %s -o %s", temp_stripped_path, temp_done_path));
+		libc::system(string::tformat_zstr("gcc -E -P -C -dD -undef %s %s -o %s", gcc_args, temp_stripped_path, temp_done_path));
 	};
 
 	ParseData data;
@@ -656,29 +656,29 @@ fn int main(String[] p_args)
 	ArgList arg_list = arg_list::init(mem, p_args);
 	defer arg_list.free();
 
-	usz exclude_def_opt = arg_list.register_option(
-		{"-ed", "--exclude-def"},
-		1, 1,
-		"", "",
-	);
+	usz help_opt = arg_list.register_option({"-h", "--help"}, 0, 0);
+	usz exclude_def_opt = arg_list.register_option({"-e", "--exclude-def"}, 1, 1);
+	usz module_opt = arg_list.register_option({"-m", "--module"}, 1, 1);
+	usz dump_intermediary_opt = arg_list.register_option({"-di", "--dump-intermediary"}, 0, 0);
+	usz dump_nodes_opt = arg_list.register_option({"-dn", "--dump-nodes"}, 0, 0);
+	usz gcc_args_opt = arg_list.register_option({"-g", "--gcc-args"}, 1, 1);
 
-	usz module_opt = arg_list.register_option(
-		{"-m", "--module"},
-		1, 1,
-		"", "",
-	);
-
-	usz dump_intermediary_opt = arg_list.register_option(
-		{"-di", "--dump-intermediary"},
-		0, 0,
-		"", "",
-	);
-
-	usz dump_nodes_opt = arg_list.register_option(
-		{"-dn", "--dump-nodes"},
-		0, 0,
-		"", "",
-	);
+	arg_list.@get_option(help_opt; String[] args) {
+		io::printn(
+			"usage: cplus3 [file(s)] [-h | --help] [-ed | --exclude-def] [-m | --module] [di | --dump-intermediary] [-dn | -dump-nodes]\n"
+			"\n"
+			"	Converts the given .h and .c files to .c3 files. Support for .c files is currently very limited.\n"
+			"	In its current state, this tool is mostly intended to speed up the process of translating .c and .h files, rather than completely automating the process\n"
+			"\n"
+			"	-h --help               Display this information.\n"
+			"	-e --exclude-def        Exclude a comma-separated list of preprocessor definitions from being included in the final Def constdef.\n"
+			"	-m --module             Set the name of the module that files are translated to. By default, the module is derived from the filename.\n"
+			"	-g --gcc-args           Pass arguments to the internal gcc instance used for preprocessing. This is useful if you want to define specific preprocessor definitions for preprocssing. Arguments should be passed as a single string.\n"
+			"	-di --dump-intermediary Dump intermediary files used for communication with gcc into the current directory when translating. Intermediary1.h is the file passed to gcc, and Intermediary2 is the result of gcc's preprocessing. This is mainly intended for debugging this tool.\n"
+			"	-dn --dump-nodes        Dump tree-sitter nodes for every line into the final .c3 files. This is mainly intended for debugging this tool.\n"
+		);
+		return 0;	
+	};
 
 	HashSetString exclude_defs;
 	exclude_defs.init(mem);
@@ -694,6 +694,11 @@ fn int main(String[] p_args)
 	String module_name = "";
 	arg_list.@get_option(module_opt; String[] args) {
 		module_name = args[1];
+	};
+
+	String gcc_args = "";
+	arg_list.@get_option(gcc_args_opt; String[] args) {
+		gcc_args = args[1];
 	};
 
 	bool dump_intermediary = false;
@@ -725,7 +730,7 @@ fn int main(String[] p_args)
 			}
 		}
 
-		translate_file(file_name, module_name, &exclude_defs, dump_intermediary, dump_nodes)!!;
+		translate_file(file_name, module_name, &exclude_defs, gcc_args, dump_intermediary, dump_nodes)!!;
 
 		if(module_name_was_blank) {
 			module_name = "";
