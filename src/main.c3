@@ -519,8 +519,6 @@ fn void? translate_file(String file_name, String module_name, HashSetString *exc
 		data.input = data.input[..dest - 1];
 	}
 
-	file::save("test.h", data.input)!!;
-
 	String output_file_name = string::format(mem, "%s.c3", file_name[..^3]);
 	data.output = file::open(output_file_name, "wb")!!;
 	free(output_file_name);
